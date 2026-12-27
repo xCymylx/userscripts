@@ -1,20 +1,16 @@
 // ==UserScript==
 // @name         Humble Bundle Key Extractor
 // @namespace    https://github.com/xCymylx/userscripts/
-// @version      1.3.1
+// @version      1.5.0
 // @license      MIT
-// @description  Extracts game keys from Humble Bundle purchase/download pages. Auto-reveals unrevealed keys. Can auto-redeem keys on Steam. Also works on membership pages.
+// @description  Extracts game keys from Humble Bundle library pages. Auto-reveals unrevealed Steam keys. Can auto-redeem keys on Steam. Links from the membership page to the current month's keys.
 // @author       Cymyl
 // @updateURL    https://raw.githubusercontent.com/xCymylx/userscripts/main/humblebundle-key-extractor.user.js
 // @downloadURL  https://raw.githubusercontent.com/xCymylx/userscripts/main/humblebundle-key-extractor.user.js
 // @icon         https://www.google.com/s2/favicons?domain=humblebundle.com
-// @match        https://www.humblebundle.com/home/purchases*
-// @match        https://www.humblebundle.com/downloads*
-// @match        https://www.humblebundle.com/*/p/*
-// @match        https://www.humblebundle.com/monthly/p/*
-// @match        https://www.humblebundle.com/membership*
+// @match        https://www.humblebundle.com/*
 // @grant        GM_xmlhttpRequest
-// @grant        GM_setClipboard
+// @grant        GM.xmlHttpRequest
 // @connect      store.steampowered.com
 // ==/UserScript==
 
@@ -22,8 +18,19 @@
   'use strict';
 
   // ─── Detect page type ────────────────────────────────────────────────────────
-  const path = window.location.pathname;
-  const isMembershipPage = path.startsWith('/membership');
+  // The site is a single-page app, so the page type is re-checked as the URL changes.
+  const isLibraryPage    = () => /^\/home\/library\/[^/]+/.test(location.pathname);
+  const isMembershipPage = () => /^\/membership(\/|$)/.test(location.pathname);
+
+  // ─── Utilities ───────────────────────────────────────────────────────────────
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  // Tampermonkey/Violentmonkey provide GM_xmlhttpRequest; Greasemonkey 4 (Firefox) only GM.xmlHttpRequest
+  const gmRequest = typeof GM_xmlhttpRequest === 'function'
+    ? GM_xmlhttpRequest
+    : details => GM.xmlHttpRequest(details);
+
+  const escapeHtml = str => str.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
   // ─── Shared Styles ───────────────────────────────────────────────────────────
   const style = document.createElement('style');
@@ -222,55 +229,7 @@
 
     .hb-tab-panel { display: none; flex-direction: column; gap: 10px; overflow: hidden; }
     .hb-tab-panel.active { display: flex; }
-
-    /* Link list for membership page */
-    #hb-dl-links {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      overflow-y: auto;
-      max-height: 50vh;
-    }
-    .hb-dl-entry {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      background: #0d0d1a;
-      border: 1px solid #2a2a4a;
-      border-radius: 6px;
-      padding: 10px 14px;
-    }
-    .hb-dl-entry-label {
-      font-size: 12px;
-      color: #e0e0e0;
-      flex: 1;
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .hb-dl-entry-label span {
-      color: #888;
-      font-size: 11px;
-      display: block;
-    }
-    .hb-dl-open-btn {
-      background: #1cb0f6;
-      color: #fff;
-      border: none;
-      border-radius: 5px;
-      padding: 5px 12px;
-      cursor: pointer;
-      font-family: inherit;
-      font-size: 11px;
-      font-weight: bold;
-      white-space: nowrap;
-      transition: background 0.2s;
-      text-decoration: none;
-      display: inline-block;
-    }
-    .hb-dl-open-btn:hover { background: #0e9cd8; color: #fff; }
+    .hb-tab-panel .hb-meta { margin-top: 0; }
 
     #hb-key-overlay {
       display: none;
@@ -280,6 +239,7 @@
       z-index: 999999;
     }
     #hb-key-overlay.visible { display: block; }
+
   `;
   document.head.appendChild(style);
 
@@ -297,10 +257,16 @@
   wrapper.innerHTML = `<button id="hb-key-btn">📋 Extract Keys</button>`;
   document.body.appendChild(wrapper);
 
+  function showModal() {
+    modal.classList.add('visible');
+    overlay.classList.add('visible');
+  }
+
   function closeModal() {
     modal.classList.remove('visible');
     overlay.classList.remove('visible');
   }
+
   overlay.addEventListener('click', closeModal);
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
@@ -308,14 +274,9 @@
   // STEAM SESSION — fetch sessionid cookie from Steam (needed for redeem API)
   // ════════════════════════════════════════════════════════════════════════════
 
-  /**
-   * Fetches the Steam register-key page to extract the sessionID embedded
-   * in the page JS, confirming the user is logged in.
-   * Returns { sessionid, loggedIn } or { loggedIn: false }.
-   */
   function getSteamSession() {
     return new Promise((resolve) => {
-      GM_xmlhttpRequest({
+      gmRequest({
         method: 'GET',
         url: 'https://store.steampowered.com/account/registerkey',
         onload(resp) {
@@ -323,7 +284,6 @@
           if (m) {
             resolve({ loggedIn: true, sessionid: m[1] });
           } else {
-            // Not logged in or page changed
             resolve({ loggedIn: false, sessionid: null });
           }
         },
@@ -332,13 +292,9 @@
     });
   }
 
-  /**
-   * Redeems a single key via Steam's AJAX endpoint.
-   * Returns one of: 'ok' | 'owned' | 'error:<message>'
-   */
   function redeemKey(key, sessionid) {
     return new Promise((resolve) => {
-      GM_xmlhttpRequest({
+      gmRequest({
         method: 'POST',
         url: 'https://store.steampowered.com/account/ajaxregisterkey/',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -346,13 +302,6 @@
         onload(resp) {
           let json;
           try { json = JSON.parse(resp.responseText); } catch { return resolve('error:Bad response'); }
-
-          // purchase_result_details codes:
-          //  9  = already owned
-          //  14 = invalid key
-          //  15 = already activated by different user
-          //  53 = too many activation attempts
-          // else check success flag
           if (json.success === 1) {
             resolve('ok');
           } else {
@@ -370,58 +319,59 @@
   }
 
   // ════════════════════════════════════════════════════════════════════════════
-  // DOWNLOAD PAGE MODE
+  // LIBRARY PAGE
   // ════════════════════════════════════════════════════════════════════════════
 
-  const REVEAL_TEXT = 'Reveal your Steam key';
-
-  function waitForReveal(keyFieldEl, timeoutMs = 8000) {
-    return new Promise((resolve, reject) => {
-      const valEl = keyFieldEl.querySelector('.keyfield-value');
-      if (valEl && valEl.textContent.trim() !== REVEAL_TEXT && valEl.textContent.trim() !== '') {
-        return resolve(valEl.textContent.trim());
-      }
-      const start = Date.now();
-      const iv = setInterval(() => {
-        const v = keyFieldEl.querySelector('.keyfield-value');
-        const txt = v ? v.textContent.trim() : '';
-        if (txt && txt !== REVEAL_TEXT) { clearInterval(iv); resolve(txt); }
-        else if (Date.now() - start > timeoutMs) { clearInterval(iv); reject(new Error('timeout')); }
-      }, 150);
-    });
+  // Class names on the new site are mostly generic Tailwind utilities, so cards are
+  // recognised by structure: a title plus either a "Reveal" button or a key button
+  // (a button whose text sits in a truncated span). Ebook/music cards have the same shape
+  // for their download format ("PDF", "MP3") but no platform icon, so they are skipped.
+  function getKeyCards() {
+    return Array.from(document.querySelectorAll('main .bg-card')).map(el => {
+      const titleEl = el.querySelector('.text-accent.truncate');
+      const platform = el.querySelector('[data-testid="platform-icons"] [aria-label]')?.getAttribute('aria-label');
+      if (!titleEl || !platform) return null;
+      const buttons = Array.from(el.querySelectorAll('button'));
+      const keyText = el.querySelector('button span.truncate')?.textContent.trim() || '';
+      return {
+        title: titleEl.textContent.trim(),
+        isSteam: platform === 'Steam',
+        revealBtn: buttons.find(b => b.textContent.trim() === 'Reveal') || null,
+        key: /^(reveal|copy gift link$)/i.test(keyText) ? '' : keyText,
+      };
+    }).filter(Boolean);
   }
 
-  async function revealAllKeys(progressEl) {
-    const redeemers = Array.from(document.querySelectorAll('.key-redeemer'));
-    const unrevealed = redeemers.filter(r => {
-      const v = r.querySelector('.keyfield-value');
-      return v && v.textContent.trim() === REVEAL_TEXT;
-    });
-    if (unrevealed.length === 0) return;
+  // Reveals keys one at a time. Returns the titles that failed to reveal.
+  async function revealSteamKeys(progressEl) {
+    const pageUrl = location.href;
+    const titles = getKeyCards().filter(c => c.isSteam && c.revealBtn).map(c => c.title);
+    const failed = [];
 
-    progressEl.innerHTML = `<span class="hb-spinner"></span> Revealing ${unrevealed.length} key${unrevealed.length !== 1 ? 's' : ''}…`;
+    for (let i = 0; i < titles.length; i++) {
+      const title = titles[i];
+      if (location.href !== pageUrl) break;
+      progressEl.innerHTML = `<span class="hb-spinner"></span> Revealing ${i + 1} of ${titles.length}: ${escapeHtml(title)}…`;
 
-    await Promise.all(unrevealed.map(async (r, i) => {
-      await new Promise(res => setTimeout(res, i * 300));
-      const kf = r.querySelector('.js-keyfield');
-      if (kf) kf.click();
-      try { await waitForReveal(kf); } catch (_) { /* timed out */ }
-    }));
+      // Look the card up again each time, since the page may have re-rendered it
+      const pending = () => getKeyCards().filter(c => c.title === title && c.isSteam && !c.key).length;
+      const before = pending();
+      const card = getKeyCards().find(c => c.title === title && c.isSteam && c.revealBtn);
+      if (!card) continue;
+      card.revealBtn.click();
+
+      const deadline = Date.now() + 15000;
+      while (pending() >= before && Date.now() < deadline) await sleep(150);
+      if (pending() >= before) failed.push(title);
+      else await sleep(300);
+    }
 
     progressEl.innerHTML = '';
+    return failed;
   }
 
   function extractKeys() {
-    const results = [];
-    document.querySelectorAll('.key-redeemer').forEach(r => {
-      const titleEl = r.querySelector('.heading-text h4');
-      const keyEl   = r.querySelector('.keyfield-value');
-      if (!keyEl) return;
-      const key = keyEl.textContent.trim();
-      if (!key || key === REVEAL_TEXT) return;
-      results.push({ title: titleEl ? titleEl.textContent.trim() : 'Unknown Game', key });
-    });
-    return results;
+    return getKeyCards().filter(c => c.key).map(({ title, key, isSteam }) => ({ title, key, isSteam }));
   }
 
   function buildText(entries, includeNames) {
@@ -430,7 +380,7 @@
       : entries.map(e => e.key).join('\n');
   }
 
-  function buildDownloadPageModal() {
+  function buildLibraryModal() {
     modal.innerHTML = `
       <h2>🎮 Key Extractor</h2>
       <div class="hb-meta" id="hb-key-count"></div>
@@ -461,10 +411,10 @@
     `;
 
     let currentEntries = [];
+    let steamEntries = []; // only Steam keys are sent to Steam
     let steamSession = null;
     let redeemRunning = false;
 
-    // ── Tabs ──────────────────────────────────────────────────────────────────
     modal.querySelectorAll('.hb-tab').forEach(tab => {
       tab.addEventListener('click', () => {
         modal.querySelectorAll('.hb-tab').forEach(t => t.classList.remove('active'));
@@ -479,16 +429,17 @@
       });
     });
 
-    // ── Helpers ───────────────────────────────────────────────────────────────
     function updateTextarea() {
       const includeNames = document.getElementById('hb-include-names').checked;
       document.getElementById('hb-key-textarea').value = buildText(currentEntries, includeNames);
     }
 
-    function setCount(n) {
-      document.getElementById('hb-key-count').textContent = n === 0
-        ? 'No keys found on this page.'
-        : `${n} key${n !== 1 ? 's' : ''} found`;
+    function setCount(n, failed) {
+      const parts = [n === 0 ? 'No keys found on this page.' : `${n} key${n !== 1 ? 's' : ''} found`];
+      const other = getKeyCards().filter(c => !c.isSteam && c.revealBtn).length;
+      if (other) parts.push(`${other} non-Steam not revealed`);
+      if (failed.length) parts.push(`failed to reveal: ${failed.join(', ')}`);
+      document.getElementById('hb-key-count').textContent = parts.join(' · ');
     }
 
     function buildRedeemRows(entries) {
@@ -499,7 +450,7 @@
         row.className = 'hb-redeem-row';
         row.dataset.key = e.key;
         row.innerHTML = `
-          <div class="hb-redeem-row-title" title="${e.key}">${e.title}</div>
+          <div class="hb-redeem-row-title" title="${escapeHtml(e.key)}">${escapeHtml(e.title)}</div>
           <span class="hb-redeem-badge hb-badge-pending">Pending</span>
         `;
         container.appendChild(row);
@@ -516,13 +467,12 @@
       else                          { badge.classList.add('hb-badge-error');  badge.textContent = message || 'Error'; }
     }
 
-    // ── Main button: extract ──────────────────────────────────────────────────
     const mainBtn = document.getElementById('hb-key-btn');
 
     mainBtn.addEventListener('click', async () => {
+      if (!isLibraryPage()) return;
       mainBtn.disabled = true;
-      modal.classList.add('visible');
-      overlay.classList.add('visible');
+      showModal();
 
       const progressEl = document.getElementById('hb-key-progress');
       const textarea   = document.getElementById('hb-key-textarea');
@@ -535,37 +485,35 @@
       copyBtn.disabled = true;
       redeemBtn.disabled = true;
 
-      // Step 1: reveal hidden keys
-      await revealAllKeys(progressEl);
+      const failed = await revealSteamKeys(progressEl);
 
-      // Step 2: extract
       currentEntries = extractKeys();
-      setCount(currentEntries.length);
+      steamEntries = currentEntries.filter(e => e.isSteam);
+      steamSession = null;
+      buildRedeemRows(steamEntries);
+      redeemStatus.textContent = steamEntries.length ? '' : 'No Steam keys to redeem.';
+      setCount(currentEntries.length, failed);
       updateTextarea();
       textarea.style.display = '';
       copyBtn.disabled = currentEntries.length === 0;
       mainBtn.disabled = false;
 
-      if (currentEntries.length === 0) return;
+      if (steamEntries.length === 0) return;
 
-      // Step 3: check Steam login in background
       progressEl.innerHTML = `<span class="hb-spinner"></span> Checking Steam login…`;
       getSteamSession().then(session => {
         progressEl.innerHTML = '';
         steamSession = session;
         if (session.loggedIn) {
           redeemBtn.disabled = false;
-          redeemStatus.textContent = `Logged in to Steam. ${currentEntries.length} key${currentEntries.length !== 1 ? 's' : ''} ready to redeem.`;
-          buildRedeemRows(currentEntries);
+          redeemStatus.textContent = `Logged in to Steam. ${steamEntries.length} key${steamEntries.length !== 1 ? 's' : ''} ready to redeem.`;
         } else {
           redeemBtn.disabled = true;
           redeemStatus.innerHTML = `Not logged in to Steam. <a href="https://store.steampowered.com/login/" target="_blank" style="color:#1cb0f6;">Log in</a> then re-open this panel.`;
-          buildRedeemRows(currentEntries);
         }
       });
     });
 
-    // ── Copy ─────────────────────────────────────────────────────────────────
     document.getElementById('hb-include-names').addEventListener('change', updateTextarea);
     document.getElementById('hb-key-close').addEventListener('click', closeModal);
 
@@ -584,9 +532,8 @@
       });
     });
 
-    // ── Redeem All ───────────────────────────────────────────────────────────
     document.getElementById('hb-steam-redeem').addEventListener('click', async () => {
-      if (redeemRunning || !steamSession?.loggedIn || currentEntries.length === 0) return;
+      if (redeemRunning || !steamSession?.loggedIn || steamEntries.length === 0) return;
       redeemRunning = true;
 
       const redeemBtn    = document.getElementById('hb-steam-redeem');
@@ -594,11 +541,11 @@
       redeemBtn.disabled = true;
       mainBtn.disabled = true;
 
-      const total = currentEntries.length;
+      const total = steamEntries.length;
       let done = 0, activated = 0, owned = 0, errors = 0;
 
-      for (const entry of currentEntries) {
-        redeemStatus.innerHTML = `<span class="hb-spinner" style="display:inline-block;width:10px;height:10px;border:2px solid #f0a500;border-top-color:transparent;border-radius:50%;animation:hb-spin 0.7s linear infinite;vertical-align:middle;margin-right:6px;"></span>Redeeming ${done + 1} of ${total}: ${entry.title}…`;
+      for (const entry of steamEntries) {
+        redeemStatus.innerHTML = `<span class="hb-spinner" style="display:inline-block;width:10px;height:10px;border:2px solid #f0a500;border-top-color:transparent;border-radius:50%;animation:hb-spin 0.7s linear infinite;vertical-align:middle;margin-right:6px;"></span>Redeeming ${done + 1} of ${total}: ${escapeHtml(entry.title)}…`;
 
         const result = await redeemKey(entry.key, steamSession.sessionid);
 
@@ -607,8 +554,7 @@
         else { errors++; updateRedeemRow(entry.key, 'error', result.replace('error:', '')); }
 
         done++;
-        // Small delay between keys to be polite to Steam's servers
-        if (done < total) await new Promise(r => setTimeout(r, 800));
+        if (done < total) await sleep(800);
       }
 
       redeemStatus.textContent = `Done! Activated: ${activated} | Already owned: ${owned} | Errors: ${errors}`;
@@ -617,85 +563,32 @@
     });
   }
 
-  // ════════════════════════════════════════════════════════════════════════════
-  // MEMBERSHIP PAGE MODE
-  // ════════════════════════════════════════════════════════════════════════════
-
-  function collectDownloadLinks() {
-    const seen = new Set();
-    const entries = [];
-
-    function add(label, sublabel, href) {
-      const url = new URL(href, location.origin).href;
-      if (seen.has(url)) return;
-      seen.add(url);
-      entries.push({ label, sublabel, url });
-    }
-
-    const extrasLink = document.querySelector('a.js-extras-link');
-    if (extrasLink) {
-      const section = extrasLink.closest('.content-choices-view') || extrasLink.parentElement;
-      const heading = section && section.querySelector('h3, .content-choices-title');
-      add(heading ? heading.textContent.trim() : 'Current Month', 'Keys & extras download page', extrasLink.href);
-    }
-
-    document.querySelectorAll('a.content-choices-footer.js-previous-month-link').forEach(a => {
-      add(a.textContent.trim(), 'Previous month keys page', a.href);
-    });
-
-    document.querySelectorAll('a.previous-month-link.js-previous-month-link').forEach(a => {
-      const view = a.closest('.content-choices-view');
-      const heading = view && view.querySelector('.content-choices-title');
-      add(heading ? `Get games from ${heading.textContent.trim()}` : a.textContent.trim(), 'Previous month keys page', a.href);
-    });
-
-    return entries;
-  }
-
-  function buildMembershipPageModal() {
-    modal.innerHTML = `
-      <h2>📦 Download Pages</h2>
-      <div class="hb-meta">
-        Keys live on each month's download page — open one below, then use
-        the 📋 button there to extract and redeem keys.
-      </div>
-      <div id="hb-dl-links"></div>
-      <div class="hb-btn-row">
-        <button class="hb-action-btn secondary" id="hb-key-close">Close</button>
-      </div>
-    `;
-
-    document.getElementById('hb-key-btn').addEventListener('click', () => {
-      const links = collectDownloadLinks();
-      const container = document.getElementById('hb-dl-links');
-      container.innerHTML = '';
-
-      if (links.length === 0) {
-        container.innerHTML = '<div style="color:#888;font-size:12px;padding:8px 0;">No download links found on this page.</div>';
-      } else {
-        links.forEach(({ label, sublabel, url }) => {
-          const entry = document.createElement('div');
-          entry.className = 'hb-dl-entry';
-          entry.innerHTML = `
-            <div class="hb-dl-entry-label">${label}<span>${sublabel}</span></div>
-            <a class="hb-dl-open-btn" href="${url}" target="_blank" rel="noopener">Open →</a>
-          `;
-          container.appendChild(entry);
-        });
-      }
-
-      modal.classList.add('visible');
-      overlay.classList.add('visible');
-    });
-
-    document.getElementById('hb-key-close').addEventListener('click', closeModal);
-  }
-
   // ─── Init ─────────────────────────────────────────────────────────────────
-  if (isMembershipPage) {
-    buildMembershipPageModal();
-  } else {
-    buildDownloadPageModal();
+  const mainBtn = document.getElementById('hb-key-btn');
+  buildLibraryModal();
+
+  // Choice games are now claimed automatically; their keys live on the library page
+  mainBtn.addEventListener('click', () => {
+    if (!isMembershipPage()) return;
+    const link = document.querySelector('main a[href*="/home/library/"]');
+    location.href = link ? link.href : '/home/library';
+  });
+
+  let lastPath = null;
+  function updateForPage() {
+    // Re-attach our elements if the site's framework re-rendered the page and dropped them
+    if (!style.isConnected) document.head.appendChild(style);
+    [overlay, modal, wrapper].forEach(el => { if (!el.isConnected) document.body.appendChild(el); });
+
+    if (location.pathname !== lastPath) {
+      lastPath = location.pathname;
+      closeModal();
+    }
+    wrapper.style.display = isLibraryPage() || isMembershipPage() ? '' : 'none';
+    const label = isMembershipPage() ? '📋 Go to Keys' : '📋 Extract Keys';
+    if (mainBtn.textContent !== label) mainBtn.textContent = label;
   }
+  updateForPage();
+  setInterval(updateForPage, 500);
 
 })();

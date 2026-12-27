@@ -7,9 +7,9 @@ A collection of Tampermonkey/Greasemonkey userscripts.
 ## Scripts
 
 ### [Humble Bundle Key Extractor](humblebundle-key-extractor.user.js)
-Extracts and copies game keys from Humble Bundle purchase, download, and membership pages. Auto-reveals unrevealed keys and can auto-redeem them directly on Steam.
+Extracts and copies game keys from Humble Bundle library pages. Auto-reveals unrevealed Steam keys and can auto-redeem them directly on Steam.
 
-**Matches:** `humblebundle.com/home/purchases`, `/downloads`, `/*/p/*`, `/membership`
+**Matches:** `humblebundle.com/*` (button appears on `/home/library/…` and `/membership`)
 
 ---
 
