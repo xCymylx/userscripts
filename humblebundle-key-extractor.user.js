@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Humble Bundle Key Extractor
 // @namespace    https://github.com/xCymylx/userscripts/
-// @version      1.5.0
+// @version      1.6.0
 // @license      MIT
-// @description  Extracts game keys from Humble Bundle library pages. Auto-reveals unrevealed Steam keys. Can auto-redeem keys on Steam. Links from the membership page to the current month's keys.
+// @description  Extracts Steam keys from Humble Bundle library pages. Auto-reveals unrevealed keys. Can auto-redeem keys on Steam and copy the ones you already own to share. Links from the membership page to the current month's keys.
 // @author       Cymyl
 // @updateURL    https://raw.githubusercontent.com/xCymylx/userscripts/main/humblebundle-key-extractor.user.js
 // @downloadURL  https://raw.githubusercontent.com/xCymylx/userscripts/main/humblebundle-key-extractor.user.js
@@ -371,7 +371,7 @@
   }
 
   function extractKeys() {
-    return getKeyCards().filter(c => c.key).map(({ title, key, isSteam }) => ({ title, key, isSteam }));
+    return getKeyCards().filter(c => c.isSteam && c.key).map(({ title, key }) => ({ title, key }));
   }
 
   function buildText(entries, includeNames) {
@@ -406,12 +406,13 @@
         </label>
         <button class="hb-action-btn secondary" id="hb-key-close">Close</button>
         <button class="hb-action-btn" id="hb-key-copy" disabled>Copy to Clipboard</button>
+        <button class="hb-action-btn" id="hb-copy-owned" style="display:none">Copy Already Owned</button>
         <button class="hb-action-btn danger" id="hb-steam-redeem" disabled style="display:none">Redeem All on Steam</button>
       </div>
     `;
 
     let currentEntries = [];
-    let steamEntries = []; // only Steam keys are sent to Steam
+    let ownedEntries = []; // keys Steam rejected as already owned, so still usable by someone else
     let steamSession = null;
     let redeemRunning = false;
 
@@ -426,8 +427,16 @@
         document.getElementById('hb-names-label').style.display = isRedeem ? 'none' : '';
         document.getElementById('hb-key-copy').style.display    = isRedeem ? 'none' : '';
         document.getElementById('hb-steam-redeem').style.display = isRedeem ? '' : 'none';
+        updateOwnedBtn();
       });
     });
+
+    function updateOwnedBtn() {
+      const btn = document.getElementById('hb-copy-owned');
+      const onRedeemTab = document.getElementById('hb-panel-redeem').classList.contains('active');
+      btn.textContent = `Copy Already Owned (${ownedEntries.length})`;
+      btn.style.display = onRedeemTab && ownedEntries.length ? '' : 'none';
+    }
 
     function updateTextarea() {
       const includeNames = document.getElementById('hb-include-names').checked;
@@ -435,9 +444,9 @@
     }
 
     function setCount(n, failed) {
-      const parts = [n === 0 ? 'No keys found on this page.' : `${n} key${n !== 1 ? 's' : ''} found`];
-      const other = getKeyCards().filter(c => !c.isSteam && c.revealBtn).length;
-      if (other) parts.push(`${other} non-Steam not revealed`);
+      const parts = [n === 0 ? 'No Steam keys found on this page.' : `${n} Steam key${n !== 1 ? 's' : ''} found`];
+      const other = getKeyCards().filter(c => !c.isSteam && (c.key || c.revealBtn)).length;
+      if (other) parts.push(`${other} non-Steam skipped`);
       if (failed.length) parts.push(`failed to reveal: ${failed.join(', ')}`);
       document.getElementById('hb-key-count').textContent = parts.join(' · ');
     }
@@ -488,17 +497,18 @@
       const failed = await revealSteamKeys(progressEl);
 
       currentEntries = extractKeys();
-      steamEntries = currentEntries.filter(e => e.isSteam);
+      ownedEntries = [];
+      updateOwnedBtn();
       steamSession = null;
-      buildRedeemRows(steamEntries);
-      redeemStatus.textContent = steamEntries.length ? '' : 'No Steam keys to redeem.';
+      buildRedeemRows(currentEntries);
+      redeemStatus.textContent = currentEntries.length ? '' : 'No Steam keys to redeem.';
       setCount(currentEntries.length, failed);
       updateTextarea();
       textarea.style.display = '';
       copyBtn.disabled = currentEntries.length === 0;
       mainBtn.disabled = false;
 
-      if (steamEntries.length === 0) return;
+      if (currentEntries.length === 0) return;
 
       progressEl.innerHTML = `<span class="hb-spinner"></span> Checking Steam login…`;
       getSteamSession().then(session => {
@@ -506,7 +516,7 @@
         steamSession = session;
         if (session.loggedIn) {
           redeemBtn.disabled = false;
-          redeemStatus.textContent = `Logged in to Steam. ${steamEntries.length} key${steamEntries.length !== 1 ? 's' : ''} ready to redeem.`;
+          redeemStatus.textContent = `Logged in to Steam. ${currentEntries.length} key${currentEntries.length !== 1 ? 's' : ''} ready to redeem.`;
         } else {
           redeemBtn.disabled = true;
           redeemStatus.innerHTML = `Not logged in to Steam. <a href="https://store.steampowered.com/login/" target="_blank" style="color:#1cb0f6;">Log in</a> then re-open this panel.`;
@@ -517,23 +527,38 @@
     document.getElementById('hb-include-names').addEventListener('change', updateTextarea);
     document.getElementById('hb-key-close').addEventListener('click', closeModal);
 
-    document.getElementById('hb-key-copy').addEventListener('click', () => {
-      const text = document.getElementById('hb-key-textarea').value;
-      const copyBtn = document.getElementById('hb-key-copy');
-      const markCopied = () => {
-        copyBtn.textContent = '✓ Copied!';
-        copyBtn.classList.add('success');
-        setTimeout(() => { copyBtn.textContent = 'Copy to Clipboard'; copyBtn.classList.remove('success'); }, 2000);
-      };
-      navigator.clipboard.writeText(text).then(markCopied).catch(() => {
-        document.getElementById('hb-key-textarea').select();
-        document.execCommand('copy');
-        markCopied();
-      });
+    async function copyText(text, btn) {
+      let copied = true;
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        const tmp = document.createElement('textarea');
+        tmp.value = text;
+        modal.appendChild(tmp);
+        tmp.select();
+        copied = document.execCommand('copy');
+        tmp.remove();
+      }
+      const label = btn.dataset.label || (btn.dataset.label = btn.textContent);
+      btn.textContent = copied ? '✓ Copied!' : 'Copy failed';
+      btn.classList.toggle('success', copied);
+      setTimeout(() => {
+        btn.textContent = label;
+        delete btn.dataset.label;
+        btn.classList.remove('success');
+      }, 2000);
+    }
+
+    document.getElementById('hb-key-copy').addEventListener('click', e => {
+      copyText(document.getElementById('hb-key-textarea').value, e.currentTarget);
+    });
+
+    document.getElementById('hb-copy-owned').addEventListener('click', e => {
+      copyText(buildText(ownedEntries, true), e.currentTarget);
     });
 
     document.getElementById('hb-steam-redeem').addEventListener('click', async () => {
-      if (redeemRunning || !steamSession?.loggedIn || steamEntries.length === 0) return;
+      if (redeemRunning || !steamSession?.loggedIn || currentEntries.length === 0) return;
       redeemRunning = true;
 
       const redeemBtn    = document.getElementById('hb-steam-redeem');
@@ -541,16 +566,16 @@
       redeemBtn.disabled = true;
       mainBtn.disabled = true;
 
-      const total = steamEntries.length;
+      const total = currentEntries.length;
       let done = 0, activated = 0, owned = 0, errors = 0;
 
-      for (const entry of steamEntries) {
+      for (const entry of currentEntries) {
         redeemStatus.innerHTML = `<span class="hb-spinner" style="display:inline-block;width:10px;height:10px;border:2px solid #f0a500;border-top-color:transparent;border-radius:50%;animation:hb-spin 0.7s linear infinite;vertical-align:middle;margin-right:6px;"></span>Redeeming ${done + 1} of ${total}: ${escapeHtml(entry.title)}…`;
 
         const result = await redeemKey(entry.key, steamSession.sessionid);
 
         if (result === 'ok')    { activated++; updateRedeemRow(entry.key, 'ok'); }
-        else if (result === 'owned') { owned++;   updateRedeemRow(entry.key, 'owned'); }
+        else if (result === 'owned') { owned++; ownedEntries.push(entry); updateRedeemRow(entry.key, 'owned'); }
         else { errors++; updateRedeemRow(entry.key, 'error', result.replace('error:', '')); }
 
         done++;
@@ -558,6 +583,7 @@
       }
 
       redeemStatus.textContent = `Done! Activated: ${activated} | Already owned: ${owned} | Errors: ${errors}`;
+      updateOwnedBtn();
       redeemRunning = false;
       mainBtn.disabled = false;
     });
